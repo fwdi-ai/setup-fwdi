@@ -1,0 +1,155 @@
+name: "Setup Forward Intelligence CLI (fwdi)"
+description: "Install a SHA-256 verified native Forward Intelligence CLI (fwdi) binary from fwdi-ai/fwdi-rs GitHub Releases with optional keyless GitHub OIDC login."
+author: "Forward Intelligence"
+branding:
+  icon: "terminal"
+  color: "blue"
+
+inputs:
+  version:
+    description: "CLI release tag to install (e.g. 'v0.2.3' or 'latest')."
+    required: false
+    default: "latest"
+  verify-checksum:
+    description: "Verify the downloaded binary against its published .sha256 digest before placing it on PATH."
+    required: false
+    default: "true"
+  client-id:
+    description: "Optional Forward Intelligence service account client ID for keyless GitHub Actions OIDC login."
+    required: false
+    default: ""
+  auth-url:
+    description: "Forward Intelligence Auth URL (used when configuring OIDC profile)."
+    required: false
+    default: "https://auth.fwdi.ai"
+  grid-url:
+    description: "Optional Forward Intelligence Control Plane URL override."
+    required: false
+    default: ""
+  base-url:
+    description: "Optional Forward Intelligence Inference API URL override."
+    required: false
+    default: ""
+  org-id:
+    description: "Optional Forward Intelligence organization ID."
+    required: false
+    default: ""
+  github-token:
+    description: "GitHub token used to resolve the latest fwdi-ai/fwdi-rs release tag without anonymous rate limits."
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  version:
+    description: "Installed fwdi CLI release tag."
+    value: ${{ steps.install.outputs.version }}
+  binary-path:
+    description: "Absolute path to the installed fwdi binary."
+    value: ${{ steps.install.outputs.binary-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install verified fwdi CLI binary
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_VERIFY_CHECKSUM: ${{ inputs.verify-checksum }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+
+        OS_RAW="$(uname -s)"
+        ARCH_RAW="$(uname -m)"
+
+        case "$OS_RAW" in
+          Linux)  OS="linux" ;;
+          Darwin) OS="darwin" ;;
+          MINGW*|MSYS*|CYGWIN*) OS="windows" ;;
+          *)
+            echo "::error::Unsupported OS: $OS_RAW"
+            exit 1
+            ;;
+        esac
+
+        case "$ARCH_RAW" in
+          x86_64|amd64) ARCH="x86_64" ;;
+          arm64|aarch64) ARCH="arm64" ;;
+          *)
+            echo "::error::Unsupported architecture: $ARCH_RAW"
+            exit 1
+            ;;
+        esac
+
+        ASSET="fwdi-${OS}-${ARCH}"
+        BIN_NAME="fwdi"
+        if [ "$OS" = "windows" ]; then
+          ASSET="${ASSET}.exe"
+          BIN_NAME="fwdi.exe"
+        fi
+
+        TAG="$INPUT_VERSION"
+        if [ "$TAG" = "latest" ] || [ -z "$TAG" ]; then
+          API_HEADERS=(-H "Accept: application/vnd.github+json")
+          if [ -n "${GH_TOKEN:-}" ]; then
+            API_HEADERS+=(-H "Authorization: Bearer ${GH_TOKEN}")
+          fi
+          TAG="$(curl -fsSL "${API_HEADERS[@]}" "https://api.github.com/repos/fwdi-ai/fwdi-rs/releases/latest" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+        fi
+
+        if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+          echo "::error::Refusing invalid release tag format: $TAG"
+          exit 1
+        fi
+
+        BASE_URL="https://github.com/fwdi-ai/fwdi-rs/releases/download/${TAG}"
+        INSTALL_DIR="${RUNNER_TOOL_CACHE:-/tmp}/fwdi/${TAG}/${OS}-${ARCH}"
+        mkdir -p "$INSTALL_DIR"
+
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+
+        echo "Downloading ${ASSET} (${TAG}) from fwdi-ai/fwdi-rs..."
+        curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+
+        if [ "$INPUT_VERIFY_CHECKSUM" = "true" ]; then
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "${BASE_URL}/${ASSET}.sha256" -o "${TMP_DIR}/${ASSET}.sha256"
+          EXPECTED="$(awk '{print $1}' "${TMP_DIR}/${ASSET}.sha256" | tr -d '\r\n')"
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+          else
+            ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+          fi
+          if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::SHA-256 verification failed for ${ASSET} (expected=${EXPECTED}, actual=${ACTUAL})"
+            exit 1
+          fi
+          echo "Verified SHA-256 (${ACTUAL}) for ${ASSET}."
+        fi
+
+        mv "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/${BIN_NAME}"
+        chmod +x "${INSTALL_DIR}/${BIN_NAME}"
+        echo "${INSTALL_DIR}" >> "$GITHUB_PATH"
+
+        echo "version=${TAG}" >> "$GITHUB_OUTPUT"
+        echo "binary-path=${INSTALL_DIR}/${BIN_NAME}" >> "$GITHUB_OUTPUT"
+        "${INSTALL_DIR}/${BIN_NAME}" --version
+
+    - name: Configure keyless GitHub Actions OIDC profile (optional)
+      if: ${{ inputs.client-id != '' }}
+      shell: bash
+      env:
+        INPUT_CLIENT_ID: ${{ inputs.client-id }}
+        INPUT_AUTH_URL: ${{ inputs.auth-url }}
+        INPUT_GRID_URL: ${{ inputs.grid-url }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
+        INPUT_ORG_ID: ${{ inputs.org-id }}
+      run: |
+        set -euo pipefail
+        ARGS=(--auth-url "$INPUT_AUTH_URL")
+        if [ -n "$INPUT_GRID_URL" ]; then ARGS+=(--grid-url "$INPUT_GRID_URL"); fi
+        if [ -n "$INPUT_BASE_URL" ]; then ARGS+=(--base-url "$INPUT_BASE_URL"); fi
+        if [ -n "$INPUT_ORG_ID" ]; then ARGS+=(--org-id "$INPUT_ORG_ID"); fi
+        fwdi "${ARGS[@]}" auth login --client-id "$INPUT_CLIENT_ID" --oidc-provider github_actions
